@@ -1,0 +1,440 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Metro Dash — Polished Endless Runner</title>
+<style>
+  :root{--bg1:#081426;--bg2:#0b2b4a;--accent:#ffd166;--muted:rgba(255,255,255,0.12);--ui:rgba(0,0,0,0.45)}
+  html,body{height:100%;margin:0;background:linear-gradient(#061026,#07283e);font-family:Inter, system-ui, -apple-system, "Segoe UI", Roboto, Arial;color:#fff}
+  #wrap{height:100%;display:flex;align-items:center;justify-content:center;flex-direction:column;padding:18px;box-sizing:border-box}
+  canvas{image-rendering:pixelated;border-radius:8px;box-shadow:0 10px 30px rgba(0,0,0,0.5);background:linear-gradient(180deg,#0b2b4a 0%, #07335a 60%)}
+  .ui{display:flex;gap:10px;align-items:center;margin-top:12px}
+  .btn{background:var(--ui);border:0;padding:8px 12px;border-radius:8px;color:#fff;cursor:pointer;font-weight:600}
+  .info{font-size:13px;opacity:.95}
+  .mutebtn{background:transparent;border:1px solid rgba(255,255,255,0.08);padding:6px 8px;border-radius:6px}
+  @media (max-width:720px){ canvas{width:92vw;height:52vw} }
+</style>
+</head>
+<body>
+<div id="wrap" role="application" aria-label="Endless runner game">
+  <canvas id="game" width="960" height="540" aria-label="Game canvas"></canvas>
+  <div class="ui">
+    <div class="info">Score: <strong id="score">0</strong></div>
+    <div class="info">Best: <strong id="best">0</strong></div>
+    <button id="pause" class="btn">Pause</button>
+    <button id="mute" class="btn mutebtn">🔊</button>
+    <div class="info" style="opacity:.9">Space / Tap to jump • Down to slide</div>
+  </div>
+</div>
+
+<script>
+(() => {
+  // Canvas & scaling for crisp pixel-art look
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  let displayW = canvas.width, displayH = canvas.height;
+  const PIXEL_SCALE = 2; // multiply logical pixels -> canvas pixels (keeps code crisp)
+  function resize() {
+    const vw = canvas.clientWidth || displayW;
+    const vh = canvas.clientHeight || displayH;
+    canvas.width = Math.floor(vw * devicePixelRatio);
+    canvas.height = Math.floor(vh * devicePixelRatio);
+    ctx.setTransform(devicePixelRatio,0,0,devicePixelRatio,0,0);
+    displayW = vw; displayH = vh;
+  }
+  resize(); window.addEventListener('resize', resize);
+
+  // UI
+  const scoreEl = document.getElementById('score');
+  const bestEl = document.getElementById('best');
+  const pauseBtn = document.getElementById('pause');
+  const muteBtn = document.getElementById('mute');
+  let muted = false;
+
+  // Game state
+  let running = false, paused = false;
+  let last = 0, elapsed = 0;
+  let speedBase = 260; let speedMult = 1;
+  let spawnTimer = 0;
+  let score = 0;
+  let best = parseInt(localStorage.getItem('metroDashBest')||'0',10);
+  bestEl.textContent = best;
+  const groundYRatio = 0.78;
+
+  // Entities
+  let obstacles = [], coins = [], particles = [], clouds = [];
+  const rng = (a,b)=> Math.random()*(b-a)+a;
+
+  // Player sprite state (procedural pixel-ish sprite)
+  const player = {
+    x: 140, y:0, w:48, h:56,
+    vy:0, gravity:2400, jump:650, grounded:false, sliding:false, alive:true,
+    anim:0, frame:0
+  };
+
+  // Input
+  const keys = {};
+  addEventListener('keydown', e => {
+    if (e.repeat) return;
+    keys[e.code] = true;
+    if (e.code==='Space' || e.code==='ArrowUp') { jump(); e.preventDefault(); }
+    if (e.code==='ArrowDown') player.sliding = true;
+    if (e.code==='KeyP') togglePause();
+  });
+  addEventListener('keyup', e => { keys[e.code]=false; if (e.code==='ArrowDown') player.sliding=false; });
+
+  canvas.addEventListener('mousedown', ()=> jump());
+  canvas.addEventListener('touchstart', (e)=>{ e.preventDefault(); jump(); }, {passive:false});
+
+  pauseBtn.addEventListener('click', togglePause);
+  muteBtn.addEventListener('click', ()=>{ muted = !muted; muteBtn.textContent = muted ? '🔈' : '🔊'; });
+
+  function togglePause(){ paused = !paused; pauseBtn.textContent = paused? 'Resume':'Pause'; if(!paused && running){ last = performance.now(); requestAnimationFrame(loop); } }
+
+  // Sound (tiny synthesized beep)
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  let audioCtx = null;
+  function playBeep(freq=440, time=0.06, vol=0.08){
+    if (muted) return;
+    if (!AudioCtx) return;
+    if (!audioCtx) audioCtx = new AudioCtx();
+    const o = audioCtx.createOscillator();
+    const g = audioCtx.createGain();
+    o.type = 'sine'; o.frequency.value = freq;
+    g.gain.value = vol;
+    o.connect(g); g.connect(audioCtx.destination);
+    o.start(); g.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + time);
+    o.stop(audioCtx.currentTime + time + 0.02);
+  }
+
+  // Helpers
+  function cw(){ return displayW; } function ch(){ return displayH; }
+  function groundY(){ return ch()*groundYRatio; }
+  function clamp(v,a,b){ return Math.max(a,Math.min(b,v)); }
+
+  // Procedural sprite frame generator (returns canvas)
+  function makePlayerFrame(state=0, slid=false){
+    const s = 1; const W = player.w/s, H = player.h/s;
+    const off = document.createElement('canvas'); off.width = W; off.height = H;
+    const g = off.getContext('2d');
+    // background transparent
+    g.clearRect(0,0,W,H);
+    // body
+    g.fillStyle = '#ff6b6b';
+    roundRect(g,6,6,W-12,H-12,8); g.fill();
+    // helmet / highlights
+    g.fillStyle = 'rgba(255,255,255,0.18)';
+    g.fillRect(10,8,12,6);
+    // eye
+    g.fillStyle = '#fff'; g.fillRect(W-18, H*0.24, 7, 7);
+    g.fillStyle = '#000'; g.fillRect(W-16, H*0.26, 3, 3);
+    // legs (animate)
+    g.fillStyle = '#7a2e2e';
+    if (slid){
+      g.fillRect(8, H-14, W-16, 8);
+    } else {
+      const legOffset = (Math.sin(state*3.5) * 4)|0;
+      g.fillRect(10, H-12+legOffset, 8, 10);
+      g.fillRect(W-18, H-12-legOffset, 8, 10);
+    }
+    return off;
+  }
+
+  // Precompute sprite frames
+  const FRAMES = [];
+  for(let i=0;i<6;i++) FRAMES.push(makePlayerFrame(i/6,false));
+  const SLIDE_FRAME = makePlayerFrame(0,true);
+
+  // Spawners
+  function spawnObstacle(){
+    const t = Math.random();
+    if (t < 0.55){
+      const h = rng(36,78);
+      obstacles.push({x:cw()+60, w:48, h, y:groundY()-h, color:'#9b6b3a', hit:false});
+    } else if (t < 0.9){
+      // tall pillar
+      const h = rng(90,140);
+      obstacles.push({x:cw()+60, w:36, h, y:groundY()-h, color:'#7a4b2a', hit:false});
+    } else {
+      // flying drone
+      const h = 36;
+      obstacles.push({x:cw()+60, w:48, h, y:groundY()-h - rng(80,160), color:'#4a90e2', fly:true, bob:Math.random()*Math.PI, hit:false});
+    }
+  }
+  function spawnCoin(){
+    coins.push({x:cw()+100, y:groundY()-rng(80,180), r:12, angle:0});
+  }
+  function spawnCloud(){
+    clouds.push({x:cw()+50, y:rng(40,ch()*0.45), w:rng(120,260), h:rng(40,80), speed:rng(20,80), alpha: rng(0.3,0.9)});
+  }
+
+  // Particles
+  function burst(x,y,col,count=14){
+    for(let i=0;i<count;i++){
+      particles.push({
+        x,y,vx:rng(-260,260), vy:rng(-520,-60), life:rng(0.5,1.1), age:0, col
+      });
+    }
+  }
+
+  // Collision
+  function rectOverlap(a,b){ return !(a.x+a.w < b.x || a.x > b.x+b.w || a.y+a.h < b.y || a.y > b.y+b.h); }
+
+  // Game loop
+  function start(){
+    obstacles=[]; coins=[]; particles=[]; clouds=[];
+    speedMult = 1; spawnTimer=0; score=0;
+    player.y = groundY()-player.h; player.vy=0; player.grounded=true; player.sliding=false; player.alive=true; player.anim=0;
+    running=true; paused=false; last = performance.now(); requestAnimationFrame(loop);
+  }
+  function end(){
+    running = true; // keep drawing
+    if (Math.floor(score) > best){ best = Math.floor(score); localStorage.setItem('metroDashBest',best); bestEl.textContent = best; }
+    playBeep(220,0.12,0.12);
+  }
+
+  function jump(){
+    if (!player.alive){ start(); return; }
+    if (player.grounded && !player.sliding){
+      player.vy = -player.jump;
+      player.grounded=false;
+      burst(player.x+player.w/2, player.y+player.h, '#fff', 8);
+      playBeep(720,0.05,0.04);
+    }
+  }
+
+  function update(dt){
+    // difficulty
+    speedMult += dt * 0.015;
+    const ws = speedBase * speedMult;
+    spawnTimer -= dt;
+    if (spawnTimer <= 0){
+      spawnTimer = rng(0.6,1.2) / Math.max(1, Math.sqrt(speedMult));
+      spawnObstacle();
+      if (Math.random() < 0.65) spawnCoin();
+      if (Math.random() < 0.45) spawnCloud();
+    }
+
+    // player physics
+    if (!player.grounded) player.vy += player.gravity * dt;
+    player.y += player.vy * dt;
+    const gY = groundY();
+    if (player.y + player.h >= gY){
+      player.y = gY - player.h; player.vy = 0; player.grounded = true;
+    } else player.grounded = false;
+
+    // sliding reduces height
+    if (player.sliding && player.grounded) { player.h = 38; } else { player.h = 56; }
+
+    // update obstacles
+    for (let i=obstacles.length-1;i>=0;i--){
+      const o = obstacles[i];
+      const speed = (o.fly ? ws*1.02 : ws);
+      o.x -= speed * dt;
+      if (o.fly) { o.bob += dt*6; o.y += Math.sin(o.bob)*12*dt; } // subtle float
+      if (o.x + o.w < -80) obstacles.splice(i,1);
+      else {
+        // collision
+        const pbox = {x:player.x+6, y:player.y+ (player.sliding? player.h*0.2:0), w:player.w-12, h:player.h - (player.sliding? player.h*0.2:0)};
+        const obox = {x:o.x, y:o.y, w:o.w, h:o.h};
+        if (!o.hit && rectOverlap(pbox, obox) && player.alive){
+          player.alive = false; o.hit = true;
+          burst(player.x+player.w/2, player.y+player.h/2, '#ff6b6b', 22);
+          end();
+        } else if (!o.passed && o.x + o.w < player.x){
+          o.passed = true; score += 12;
+        }
+      }
+    }
+
+    // coins
+    for (let i=coins.length-1;i>=0;i--){
+      const c = coins[i]; c.x -= ws * dt * 1.02; c.angle += dt*8;
+      if (c.x + c.r < -60) coins.splice(i,1);
+      else {
+        const cbox = {x:c.x-c.r, y:c.y-c.r, w:c.r*2, h:c.r*2};
+        const pbox = {x:player.x, y:player.y, w:player.w, h:player.h};
+        if (rectOverlap(cbox,pbox)){ score += 45; burst(c.x,c.y,'#ffd166',10); playBeep(980,0.04,0.03); coins.splice(i,1); }
+      }
+    }
+
+    // clouds
+    for (let i=clouds.length-1;i>=0;i--){
+      const cl = clouds[i]; cl.x -= cl.speed * dt * 0.6;
+      if (cl.x + cl.w < -200) clouds.splice(i,1);
+    }
+
+    // particles
+    for (let i=particles.length-1;i>=0;i--){
+      const p = particles[i];
+      p.age += dt; if (p.age >= p.life){ particles.splice(i,1); continue; }
+      p.vy += 1200 * dt; p.x += p.vx * dt; p.y += p.vy * dt;
+    }
+
+    // time-score
+    score += Math.floor(8 * dt * speedMult);
+    scoreEl.textContent = Math.floor(score);
+    // spawn helper cloud if few
+    if (clouds.length < 2 && Math.random() < 0.01) spawnCloud();
+
+    // animate player frames
+    player.anim += dt * 12 * (player.grounded ? 1 : 0.6);
+    player.frame = (Math.floor(player.anim) % FRAMES.length);
+  }
+
+  // Rendering
+  function loop(ts){
+    if (!running) return;
+    const dt = Math.min(0.04, (ts - last)/1000 || 0);
+    last = ts;
+    if (!paused) update(dt);
+    draw();
+    if (!paused) requestAnimationFrame(loop);
+  }
+
+  function draw(){
+    const W = cw(), H = ch();
+    // sky gradient
+    const g = ctx.createLinearGradient(0,0,0,H);
+    g.addColorStop(0,'#071c33'); g.addColorStop(1,'#06223a');
+    ctx.fillStyle = g; ctx.fillRect(0,0,W,H);
+
+    // distant city silhouette
+    drawCity(W,H);
+
+    // parallax clouds (back)
+    for (const cl of clouds){
+      ctx.globalAlpha = clamp(cl.alpha,0.1,1);
+      ctx.fillStyle = '#ffffff';
+      roundRect(ctx, cl.x, cl.y, cl.w, cl.h, cl.h*0.5);
+      ctx.globalAlpha = 1;
+    }
+
+    // ground & track
+    const gy = groundY();
+    ctx.fillStyle = '#0b1620';
+    ctx.fillRect(0, gy, W, H-gy);
+    // road stripes
+    ctx.fillStyle = '#1b2b3b';
+    ctx.fillRect(0, gy+8, W, 48);
+    for (let i=0;i<20;i++){
+      ctx.fillStyle = i%2? '#243544':'#1b2b3b';
+      ctx.fillRect((i*120 + (performance.now()*0.05 % 120))% (W+120) - 120, gy+30, 70, 6);
+    }
+
+    // coins (draw behind obstacles)
+    for (const c of coins){
+      ctx.save(); ctx.translate(c.x, c.y); ctx.rotate(c.angle);
+      ctx.fillStyle = '#ffd166'; circle(ctx, 0, 0, c.r);
+      ctx.fillStyle = 'rgba(255,255,255,0.22)'; circle(ctx, -4, -4, c.r*0.4);
+      ctx.restore();
+    }
+
+    // obstacles
+    for (const o of obstacles){
+      ctx.fillStyle = o.color;
+      // soft shadow
+      ctx.fillStyle = 'rgba(0,0,0,0.22)';
+      ctx.fillRect(o.x+6, o.y+o.h-6, o.w, 6);
+      // main
+      ctx.fillStyle = o.color;
+      roundRect(ctx, o.x, o.y, o.w, o.h, 8);
+      // detail
+      ctx.fillStyle = 'rgba(255,255,255,0.06)';
+      ctx.fillRect(o.x+6, o.y+8, o.w-12, Math.max(6,o.h-16));
+      if (o.fly){
+        // glow
+        ctx.fillStyle = 'rgba(74,144,226,0.12)';
+        circle(ctx, o.x + o.w/2, o.y + o.h/2, o.w*0.9);
+      }
+    }
+
+    // player shadow
+    ctx.fillStyle = 'rgba(0,0,0,0.25)';
+    ctx.beginPath(); ctx.ellipse(player.x + player.w/2, gy + 8, player.w*0.5, 10, 0, 0, Math.PI*2); ctx.fill();
+
+    // player sprite (draw scaled for pixel look)
+    const frameCanvas = player.sliding ? SLIDE_FRAME : FRAMES[player.frame];
+    // draw scaled with crisp look
+    ctx.imageSmoothingEnabled = false;
+    const scale = 1.1;
+    ctx.drawImage(frameCanvas, 0,0, frameCanvas.width, frameCanvas.height,
+      player.x, player.y, player.w*scale, player.h*scale);
+    ctx.imageSmoothingEnabled = true;
+
+    // particles
+    for (const p of particles){
+      const t = 1 - (p.age / p.life);
+      ctx.fillStyle = p.col; circle(ctx, p.x, p.y, Math.max(1, 6 * t));
+    }
+
+    // overlays: intro / gameover
+    if (!running){
+      ctx.fillStyle = 'rgba(0,0,0,0.55)'; ctx.fillRect(W*0.06, H*0.12, W*0.88, H*0.76);
+      ctx.fillStyle = '#fff'; ctx.textAlign = 'center';
+      ctx.font = '42px sans-serif'; ctx.fillText('Metro Dash', W/2, H*0.32);
+      ctx.font = '18px sans-serif'; ctx.fillText('Tap / Space to start — collect coins and dodge drones!', W/2, H*0.38);
+      ctx.font = '16px monospace'; ctx.fillText('Polished single-file HTML5 • No external assets', W/2, H*0.44);
+    } else if (!player.alive){
+      ctx.fillStyle = 'rgba(0,0,0,0.45)'; ctx.fillRect(0,0,W,H);
+      ctx.fillStyle = '#fff'; ctx.textAlign = 'center';
+      ctx.font = 'bold 40px sans-serif'; ctx.fillText('Game Over', W/2, H*0.36);
+      ctx.font = '22px sans-serif'; ctx.fillText('Score: ' + Math.floor(score), W/2, H*0.44);
+      ctx.font = '16px sans-serif'; ctx.fillText('Click / Space to restart', W/2, H*0.53);
+    }
+
+  }
+
+  // little city silhouette for background
+  function drawCity(W,H){
+    ctx.save();
+    const gy = groundY();
+    const grad = ctx.createLinearGradient(0,gy*0.2,W,gy);
+    grad.addColorStop(0,'rgba(255,255,255,0.02)'); grad.addColorStop(1,'rgba(255,255,255,0.00)');
+    ctx.fillStyle = grad;
+    // simple polygon city
+    ctx.beginPath();
+    ctx.moveTo(0, gy*0.7);
+    for (let i=0;i<12;i++){
+      const bx = (i/11)*W; const bh = rng(20,120);
+      ctx.lineTo(bx, gy*0.7 - bh);
+    }
+    ctx.lineTo(W, gy*0.7); ctx.lineTo(W, H); ctx.lineTo(0,H); ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // drawing helpers
+  function roundRect(g,x,y,w,h,r){ g.beginPath(); g.moveTo(x+r,y); g.lineTo(x+w-r,y); g.quadraticCurveTo(x+w,y,x+w,y+r); g.lineTo(x+w,y+h-r); g.quadraticCurveTo(x+w,y+h,x+w-r,y+h); g.lineTo(x+r,y+h); g.quadraticCurveTo(x,y+h,x,y+h-r); g.lineTo(x,y+r); g.quadraticCurveTo(x,y,x+r,y); g.closePath(); g.fill(); }
+  function circle(g,x,y,r){ g.beginPath(); g.arc(x,y,r,0,Math.PI*2); g.closePath(); g.fill(); }
+
+  // bootstrap: start on first interaction
+  function firstInteraction(){
+    const h = (e) => { if (!running) start(); window.removeEventListener('keydown',h); window.removeEventListener('mousedown',h); window.removeEventListener('touchstart',h); };
+    window.addEventListener('keydown',h); window.addEventListener('mousedown',h); window.addEventListener('touchstart',h,{passive:true});
+  }
+  firstInteraction();
+
+  // adaptive spawn frequency tweak
+  setInterval(()=>{ /* nothing heavy needed here */ }, 1200);
+
+  // attach main run loop and ensure initial render when not started
+  (function initialRender(){
+    running = false; draw();
+  })();
+
+  // Expose start on jump if not running
+  function ensureStartOnFirstAction(){
+    const handler = (e) => { if (!running) start(); window.removeEventListener('keydown', handler); window.removeEventListener('mousedown', handler); window.removeEventListener('touchstart', handler); };
+    window.addEventListener('keydown', handler); window.addEventListener('mousedown', handler); window.addEventListener('touchstart', handler, {passive:true});
+  }
+  ensureStartOnFirstAction();
+
+  // Small game loop tick so canvas displays before start
+  setInterval(()=>{ draw(); }, 600);
+
+})();
+</script>
+</body>
+</html>
